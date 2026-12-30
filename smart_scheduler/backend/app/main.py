@@ -73,6 +73,12 @@ async def _on_ha_ready(states: list[dict]) -> None:
     """Moi lan HA (re)connect: tat bu 1 lan cho khung gio con co ma thiet bi van
     bat (khong quet dinh ky)."""
     await recover_ranges(states=states, trust_connection=True)
+    await manual_timer.retry_pending()
+
+
+async def _on_device_event(eid: str, old: dict | None, new: dict | None) -> None:
+    await on_device_back(eid, old, new)
+    await manual_timer.on_device_back(eid, old, new)
 
 
 async def _load_ha_timezone() -> bool:
@@ -140,7 +146,7 @@ async def lifespan(app: FastAPI):
     _scheduler_task = asyncio.create_task(scheduler_loop())
     _presence_task = asyncio.create_task(presence.presence_loop())
     auto_off.set_ready_hook(_on_ha_ready)
-    auto_off.set_event_hook(on_device_back)
+    auto_off.set_event_hook(_on_device_event)
     manager.add_listener(auto_off.on_schedule_event)
     manager.add_listener(companion.on_schedule_event)
     _auto_off_task = asyncio.create_task(auto_off.auto_off_loop())

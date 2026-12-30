@@ -27,6 +27,7 @@ log = logging.getLogger("ha_smart_scheduler.companion")
 INACTIVE = ("off", "closed", "closing", "unavailable", "unknown", None)
 SERVICES = {"valve": ("open_valve", "close_valve"), "cover": ("open_cover", "close_cover")}
 DEFAULT_DELAY = 2
+RETRY_DELAYS = (30, 120, 600)  # lenh tat loi
 
 
 @dataclass
@@ -42,6 +43,7 @@ _rules: dict[str, Rule] = {}  # thiet bi mo cung -> quy tac da gop
 _timers: dict[str, asyncio.Task] = {}  # thiet bi mo cung -> hen tat
 _switching: dict[str, bool] = {}  # lenh bat (True)/tat (False) dang gui
 _locks: dict[str, asyncio.Lock] = {}
+_fails: dict[str, int] = {}  # so lan lenh tat loi lien tiep
 
 
 def is_active(state: str | None) -> bool:
@@ -115,6 +117,7 @@ def evaluate(companion: str) -> None:
         return
     if any(is_active(_states.get(e)) for e in rule.members):
         _cancel_timer(companion)
+        _fails.pop(companion, None)
         if not _companion_on(companion):
             _switch(companion, True)
         return
@@ -169,6 +172,7 @@ async def _call(companion: str, turn_on: bool) -> None:
         on_state = "open" if domain == "valve" else "on"
         off_state = "closed" if domain == "valve" else "off"
         _states[companion] = on_state if turn_on else off_state
+        _fails.pop(companion, None)
         status = "success"
         message = (tr("Thiết bị mở cùng: bật vì có thiết bị trong nhóm đang bật", "Companion device: turned on because a device in the group is on")
                    if turn_on else
@@ -179,6 +183,10 @@ async def _call(companion: str, turn_on: bool) -> None:
         message = tr(f"Thiết bị mở cùng: {'bật' if turn_on else 'tắt'} thất bại: {exc}",
                      f"Companion device: turning {'on' if turn_on else 'off'} failed: {exc}")
         log.warning("Companion %s %s that bai: %s", companion, service, exc)
+        n = _fails.get(companion, 0)
+        if not turn_on and rule and companion not in _timers and n < len(RETRY_DELAYS):
+            _fails[companion] = n + 1
+            _timers[companion] = asyncio.create_task(_wait_and_turn_off(companion, RETRY_DELAYS[n]))
     if schedule:
         crud.add_history(schedule["id"], name, None, status, message)
 
@@ -225,10 +233,15 @@ async def on_change(eid: str, old: dict | None, new: dict | None) -> None:
     """1 su kien state_changed tu HA. Bo qua nhanh entity khong lien quan."""
     if eid not in _states:
         return
-    was = is_active(_states.get(eid))
+    previous = _states.get(eid)
+    was = is_active(previous)
     _states[eid] = new.get("state") if new else None
     if was == is_active(_states[eid]):
         return  # chi doi thuoc tinh
+    # Bom vua co lai sau khi mat ket noi ma ca nhom da tat: tat bu (v0.6.4)
+    if eid in _rules and previous in ("unavailable", "unknown", None):
+        _fails.pop(eid, None)
+        evaluate(eid)
     for companion, rule in _rules.items():
         if eid in rule.members:
             evaluate(companion)
@@ -247,3 +260,4 @@ def reset() -> None:
     _rules.clear()
     _switching.clear()
     _locks.clear()
+    _fails.clear()

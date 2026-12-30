@@ -18,7 +18,11 @@ from app.i18n import tr
 
 log = logging.getLogger("ha_smart_scheduler.manual_timer")
 
-_active: dict[str, dict] = {}  # id -> {entity_ids, off_at (iso|None), task}
+_active: dict[str, dict] = {}  # id -> {entity_ids, off_at (iso|None), task[, pending]}
+# pending = da qua gio tat nhung thiet bi mat ket noi / lenh khong toi duoc HA:
+# giu hen, tat khi thiet bi/HA tro lai (v0.6.4). Qua PENDING_MAX_AGE thi bo.
+NO_STATE = ("unavailable", "unknown", None)
+PENDING_MAX_AGE = timedelta(hours=48)
 RETRY_SECONDS = 30
 MAX_RETRIES = 2
 
@@ -59,6 +63,7 @@ async def start(entity_ids: list[str], auto_off_minutes: float | None) -> dict:
     with sources.acting_as("forced", tr("Bật cưỡng chế", "Forced on")):
         await homeassistant.call_service("homeassistant", "turn_on", entity_ids, {})
     started_at = _now_iso()
+    await _forget_pending(entity_ids)  # bat lai roi thi hen tat cu khong con ap dung
     wait = tr(f", tự tắt sau {auto_off_minutes:g} phút", f", auto-off in {auto_off_minutes:g} min") if auto_off_minutes and auto_off_minutes > 0 else ""
     crud.add_history(None, tr("Bật cưỡng chế", "Forced on"), None, "success", tr(f"Đã bật {', '.join(entity_ids)}{wait}", f"Turned on {', '.join(entity_ids)}{wait}"), manual=True)
     if not auto_off_minutes or auto_off_minutes <= 0:
@@ -76,21 +81,18 @@ async def start(entity_ids: list[str], auto_off_minutes: float | None) -> dict:
 
 async def _auto_off(tid: str, entity_ids: list[str], delay_seconds: float) -> None:
     error: Exception | None = None
+    gone: list[str] = []
     try:
         await asyncio.sleep(delay_seconds)
         # "Loi" = lenh tat khong toi duoc HA (mat ket noi, HA tra loi loi), KHONG
         # phai thiet bi dang tat. Moi lan gui deu doc lai trang thai: thiet bi da
-        # tat/bi nguoi dung bat lai thi khong gui gi. Toi da 1 + MAX_RETRIES lan,
-        # het thi ghi loi vao nhat ky roi bo hen (v0.5.94).
+        # tat/bi nguoi dung bat lai thi khong gui gi. Toi da 1 + MAX_RETRIES lan
+        # (v0.5.94), het thi ghi loi va cho thiet bi/HA tro lai (v0.6.4).
         for attempt in range(1 + MAX_RETRIES):
             if attempt:
                 await asyncio.sleep(RETRY_SECONDS)
             try:
-                states = {s["entity_id"]: s.get("state") for s in await homeassistant.get_states()}
-                live = [e for e in entity_ids if states.get(e) not in ("off", "closed")]
-                if live:
-                    with sources.acting_as("forced", tr("Bật cưỡng chế", "Forced on")):
-                        await homeassistant.call_service("homeassistant", "turn_off", live, {})
+                gone = await _turn_off_live(entity_ids)
                 error = None
                 break
             except Exception as exc:  # noqa: BLE001
@@ -98,14 +100,93 @@ async def _auto_off(tid: str, entity_ids: list[str], delay_seconds: float) -> No
                 log.warning("Manual timer %s tu tat that bai (lan %d/%d): %s", tid, attempt + 1, 1 + MAX_RETRIES, exc)
     except asyncio.CancelledError:
         return  # shutdown giu DB; cancel() chu dong se xoa DB truoc khi huy task
+    if error is not None:
+        crud.add_history(None, tr("Bật cưỡng chế", "Forced on"), None, "error",
+                         tr(f"Hẹn tự tắt thất bại sau {1 + MAX_RETRIES} lần thử, sẽ tắt khi kết nối lại: {error}",
+                            f"Auto-off failed after {1 + MAX_RETRIES} attempts, will retry when reconnected: {error}"), manual=True)
+        _keep_pending(tid, entity_ids)
+    elif gone:
+        crud.add_history(None, tr("Bật cưỡng chế", "Forced on"), None, "warning",
+                         tr(f"Đang mất kết nối, sẽ tắt khi kết nối lại: {', '.join(gone)}",
+                            f"Unavailable, will turn off when back: {', '.join(gone)}"), manual=True)
+        _keep_pending(tid, gone)
+    else:
+        await _finish(tid, entity_ids)
+
+
+async def _turn_off_live(entity_ids: list[str]) -> list[str]:
+    """Tat thiet bi dang bat, tra ve cac thiet bi mat ket noi/chua duoc HA nap."""
+    states = {s["entity_id"]: s.get("state") for s in await homeassistant.get_states()}
+    gone = [e for e in entity_ids if states.get(e) in NO_STATE]
+    live = [e for e in entity_ids if e not in gone and states.get(e) not in ("off", "closed")]
+    if live:
+        with sources.acting_as("forced", tr("Bật cưỡng chế", "Forced on")):
+            await homeassistant.call_service("homeassistant", "turn_off", live, {})
+    return gone
+
+
+def _keep_pending(tid: str, entity_ids: list[str]) -> None:
+    entry = _active.get(tid)
+    if not entry:
+        return
+    entry["entity_ids"] = list(entity_ids)
+    entry["pending"] = True
+    crud.save_manual_timer({k: entry[k] for k in ("id", "entity_ids", "started_at", "off_at")})
+
+
+async def _finish(tid: str, entity_ids: list[str]) -> None:
     _active.pop(tid, None)
     crud.delete_manual_timer(tid)
-    if error is None:
-        crud.add_history(None, tr("Bật cưỡng chế", "Forced on"), None, "success", tr("Tự tắt theo hẹn giờ thủ công", "Automatically turned off by manual timer"), manual=True)
-    else:
-        crud.add_history(None, tr("Bật cưỡng chế", "Forced on"), None, "error",
-                         tr(f"Hẹn tự tắt thất bại sau {1 + MAX_RETRIES} lần thử: {error}", f"Auto-off failed after {1 + MAX_RETRIES} attempts: {error}"), manual=True)
-    await manager.broadcast("manual_timer_finished", {"id": tid, "entity_ids": entity_ids, "status": "success" if error is None else "error"})
+    crud.add_history(None, tr("Bật cưỡng chế", "Forced on"), None, "success", tr("Tự tắt theo hẹn giờ thủ công", "Automatically turned off by manual timer"), manual=True)
+    await manager.broadcast("manual_timer_finished", {"id": tid, "entity_ids": entity_ids, "status": "success"})
+
+
+async def retry_pending(entity_id: str | None = None) -> None:
+    """Thiet bi vua tro lai (entity_id) hoac HA vua ket noi lai (None)."""
+    for tid, entry in list(_active.items()):
+        if not entry.get("pending") or (entity_id and entity_id not in entry["entity_ids"]):
+            continue
+        off_at = datetime.fromisoformat(entry["off_at"])
+        if off_at.tzinfo is None:
+            off_at = off_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - off_at > PENDING_MAX_AGE:
+            _active.pop(tid, None)
+            crud.delete_manual_timer(tid)
+            await manager.broadcast("manual_timer_finished", {"id": tid, "entity_ids": entry["entity_ids"], "status": "error"})
+            continue
+        entry["pending"] = False  # chan 2 su kien cung gui lenh
+        try:
+            gone = await _turn_off_live(entry["entity_ids"])
+        except Exception as exc:  # noqa: BLE001
+            entry["pending"] = True
+            log.warning("Manual timer %s tat bu that bai: %s", tid, exc)
+            continue
+        if tid not in _active:
+            continue  # vua bi huy
+        if gone:
+            _keep_pending(tid, gone)
+        else:
+            await _finish(tid, entry["entity_ids"])
+
+
+async def on_device_back(eid: str, old: dict | None, new: dict | None) -> None:
+    if (old or {}).get("state") in NO_STATE and (new or {}).get("state") not in NO_STATE:
+        await retry_pending(eid)
+
+
+async def _forget_pending(entity_ids: list[str]) -> None:
+    for tid, entry in list(_active.items()):
+        if not entry.get("pending"):
+            continue
+        rest = [e for e in entry["entity_ids"] if e not in entity_ids]
+        if rest == entry["entity_ids"]:
+            continue
+        if rest:
+            _keep_pending(tid, rest)
+        else:
+            _active.pop(tid, None)
+            crud.delete_manual_timer(tid)
+            await manager.broadcast("manual_timer_finished", {"id": tid, "entity_ids": entry["entity_ids"], "status": "cancelled"})
 
 
 def replace_entity(old_id: str, new_id: str) -> None:
@@ -121,6 +202,7 @@ def replace_entity(old_id: str, new_id: str) -> None:
             j = new_id if i == old_id else i
             if j not in ids:
                 ids.append(j)
+        entry.pop("pending", None)  # task moi tu kiem lai
         entry["task"].cancel()  # CancelledError -> return, khong xoa DB
         off_at = datetime.fromisoformat(entry["off_at"])
         if off_at.tzinfo is None:

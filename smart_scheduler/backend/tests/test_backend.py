@@ -718,6 +718,8 @@ def test_on_not_replayed_after_off_deadline(fake_ha, engine_clock):
 def test_force_on_timer_cancel_and_restore(fake_ha, monkeypatch):
     from app import manual_timer
 
+    fake_ha.states = [{"entity_id": f"switch.{x}", "state": "on"} for x in "fgh"]
+
     async def scenario():
         rec = await manual_timer.start(["switch.f"], 0.02)  # ~1.2s
         assert fake_ha.calls[-1] == ("homeassistant", "turn_on", ["switch.f"])

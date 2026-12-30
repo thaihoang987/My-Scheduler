@@ -794,6 +794,59 @@ async def turn_off_running(schedule_ids: list[str], reason: str) -> list[str]:
     return targets
 
 
+async def apply_range_edit(schedule_id: str) -> None:
+    """Sua gio khi khung dang chay (v0.6.4). Gio Tat moi da qua -> tat ngay (lich
+    se khong chay nua vi moc do nam truoc luc sua). Gio Tat moi con o phia truoc
+    -> ghi lai co theo cau hinh moi de van tat bu duoc."""
+    schedules = crud.list_schedules()
+    by_id = {s["id"]: s for s in schedules}
+    for row in crud.list_ranges():
+        if schedule_id not in (row["on_id"], row["off_id"]):
+            continue
+        on, off = by_id.get(row["on_id"]), by_id.get(row["off_id"])
+        start, deadline = _parse_dt(row["start"]), _parse_dt(row["deadline"])
+        if not on or not off or start is None or deadline is None or json.loads(row.get("pending") or "[]"):
+            continue
+        if not (on.get("enabled", True) and crud.card_on(on) and off.get("enabled", True) and crud.card_on(off)):
+            continue
+        if _revision(on) == row["on_rev"] and _revision(off) == row["off_rev"]:
+            continue  # khong doi gio/thiet bi/hanh dong
+        tz = _tz(off.get("timezone") or DEFAULT_TIMEZONE)
+        now = datetime.now(tz)
+        if deadline <= now:
+            continue
+        end = _scheduled_dt_for_date(off, start.astimezone(tz).date() + timedelta(days=range_day_offset(on, off)), tz)
+        if end is None:
+            continue
+        slot = _slot_key(end)
+        if end > now:
+            crud.open_range(row["on_id"], row["off_id"], row["start"], slot, _revision(on), _revision(off))
+            continue
+        if schedule_id != row["off_id"]:
+            continue  # giao dien luu moc Bat truoc roi moi den moc Tat - doi moc Tat
+        async with _slot_lock(off["id"]):
+            targets = [e for e in off.get("target_entities") or [] if not _is_one_shot(e)]
+            targets, gone = await _still_on(targets)
+            crud.mark_executed(off["id"], slot, "success")
+            crud.open_range(row["on_id"], row["off_id"], row["start"], slot, _revision(on), _revision(off))
+            try:
+                if targets:
+                    with sources.acting_as("schedule", off["name"]):
+                        await homeassistant.call_service("homeassistant", "turn_off", targets, {})
+            except Exception as exc:  # noqa: BLE001 - giu co, thu lai
+                crud.mark_executed(off["id"], slot, "error")
+                crud.add_history(off["id"], off["name"], slot, "error", str(exc))
+                _retry_later()
+                continue
+            crud.add_history(off["id"], off["name"], slot, "success",
+                             tr("Tắt ngay: giờ Tắt mới đã qua khi đang trong khung giờ bật",
+                                "Turned off now: the new end time has already passed during an active time range"))
+            if gone:
+                crud.set_range_pending(off["id"], slot, gone)
+            else:
+                crud.close_range(row["on_id"])
+
+
 RECOVERY_INTERVAL_SECONDS = 30
 RETRY_DELAYS = (30, 120, 600)
 _retry_task: asyncio.Task | None = None

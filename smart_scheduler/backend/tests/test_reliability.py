@@ -208,7 +208,8 @@ def test_manual_timer_retries_twice_then_logs_error(monkeypatch):
     _timer()
     run(manual_timer._auto_off("t1", ["switch.a"], 0))
     assert len(calls) == 3  # 1 lan dau + 2 lan thu lai, khong lap nua
-    assert crud.list_history(5)[0]["status"] == "error" and crud.list_manual_timers() == []
+    assert crud.list_history(5)[0]["status"] == "error"
+    assert len(crud.list_manual_timers()) == 1  # v0.6.4: giu hen de tat khi ket noi lai
 
 
 def test_manual_timer_retry_succeeds_second_time(monkeypatch):
