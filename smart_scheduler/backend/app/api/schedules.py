@@ -3,7 +3,7 @@ from fastapi import APIRouter, HTTPException
 from app import crud
 from app import homeassistant, sources
 from app.models import ScheduleGroupToggle, ScheduleIds, ScheduleIn, ScheduleOut, ScheduleReorder
-from app.scheduler_engine import compute_next_run, normalize_range_days, one_shot_only, run_schedule_now, turn_off_running
+from app.scheduler_engine import apply_range_edit, compute_next_run, normalize_range_days, one_shot_only, run_schedule_now, turn_off_running
 from app.ws import manager
 from app.i18n import tr
 
@@ -92,6 +92,8 @@ async def update_schedule(schedule_id: str, payload: ScheduleIn):
         raise HTTPException(404, "Schedule not found")
     if updated.get("group_id") and normalize_range_days({updated["group_id"]}):
         updated = crud.get_schedule(schedule_id)
+    await apply_range_edit(schedule_id)
+    updated = crud.get_schedule(schedule_id)
     await manager.broadcast("schedule_updated", updated)
     return _with_next_run(updated)
 

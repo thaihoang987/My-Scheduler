@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.4
+
+- Fix: a Forced-on timer that ends while the device is unavailable (or Home Assistant is unreachable) is now kept, and the device is turned off as soon as it is back (for up to 48 hours). Before, the timer was dropped and the device stayed on.
+- Fix: a companion device that was unavailable when its group went off is now turned off when it comes back.
+- Fix: a failed turn-off of a companion device is retried after 30 s, 2 min and 10 min.
+- Fix: moving the end time of a running time range to a time that has already passed now turns the device off right away. Changing it to a later time keeps the catch-up turn-off working.
+
 ## 0.6.3
 
 - Fix: "Auto-off after being on" now retries a failed turn-off command after 30 s, 2 min and 10 min. Before, a command that failed once was not sent again until Home Assistant reconnected.
