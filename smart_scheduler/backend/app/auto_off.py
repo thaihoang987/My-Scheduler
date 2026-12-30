@@ -40,6 +40,8 @@ _states: dict[str, str | None] = {}  # entity dang theo doi -> state gan nhat
 _changed: dict[str, datetime | None] = {}  # entity -> last_changed gan nhat
 _tasks: dict[str, asyncio.Task] = {}  # entity -> hen tat 1 lan
 _sent: set[str] = set()  # da gui lenh tat trong lan ket noi nay (khong gui lai)
+RETRY_DELAYS = (30, 120, 600)  # giay: lenh tat bi loi thi thu lai (vd HA vua khoi dong)
+_fails: dict[str, int] = {}  # entity -> so lan gui lenh tat bi loi
 _ready_hook = None
 
 
@@ -154,6 +156,7 @@ def _cancel(eid: str) -> None:
 def _drop_mark(eid: str) -> bool:
     _cancel(eid)
     _sent.discard(eid)
+    _fails.pop(eid, None)
     if eid in crud.list_auto_off_state():
         crud.delete_auto_off_state(eid)
         return True
@@ -174,6 +177,8 @@ def _first_mark(eid: str, schedule: dict, now: datetime) -> datetime:
 async def _settle(eid: str, now: datetime, rule_map: dict[str, tuple[int, dict]]) -> list[str]:
     """Dat lai hen cho 1 entity theo moc dang luu. Da qua han thi tat ngay
     (1 lan), chua thi hen toi dung moc. Tra ve [eid] neu vua gui lenh tat."""
+    if eid in _sent and eid in _fails and eid in _tasks:
+        return []  # lenh tat vua loi, dang cho den luot thu lai
     _cancel(eid)
     rule = rule_map.get(eid)
     on_since = _parse(crud.list_auto_off_state().get(eid))
@@ -192,6 +197,7 @@ async def _wait_and_expire(eid: str, delay: float) -> None:
     except asyncio.CancelledError:
         return
     _tasks.pop(eid, None)
+    _sent.discard(eid)  # den han / den luot thu lai: duoc phep gui
     try:
         now = _now()
         await _settle(eid, now, rules())  # kiem tra lai bang dong ho that (VM tam dung lam sleep lech)
@@ -218,9 +224,15 @@ async def _expire(eid: str, now: datetime, rule_map: dict[str, tuple[int, dict]]
         with sources.acting_as("auto_off", schedule["name"]):
             await homeassistant.call_service("homeassistant", "turn_off", [eid], {})
         status, message = "success", tr(f"Tự tắt sau khi bật {dur}", f"Auto-off after being on for {dur}")
+        _fails.pop(eid, None)
     except Exception as exc:  # noqa: BLE001
         status, message = "error", tr(f"Tự tắt sau {dur} thất bại: {exc}", f"Auto-off after {dur} failed: {exc}")
         log.warning("Auto-off %s that bai: %s", eid, exc)
+        tried = _fails.get(eid, 0)
+        if tried < len(RETRY_DELAYS):
+            _fails[eid] = tried + 1
+            _cancel(eid)
+            _tasks[eid] = asyncio.create_task(_wait_and_expire(eid, RETRY_DELAYS[tried]))
     crud.add_history(schedule["id"], schedule["name"], None, status, message)
     await manager.broadcast("auto_off_updated", {})
     return status == "success"
@@ -234,6 +246,7 @@ async def sync(now: datetime | None = None, states: list[dict] | None = None) ->
     rule_map = rules()
     if reconnect:
         _sent.clear()  # ket noi moi -> duoc phep gui 1 lan nua cho thiet bi con bat
+        _fails.clear()
         snapshot = {s["entity_id"]: s for s in states}
         for eid in rule_map:
             st = snapshot.get(eid)
