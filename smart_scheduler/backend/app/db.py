@@ -109,7 +109,8 @@ CREATE TABLE IF NOT EXISTS active_ranges (
     start TEXT NOT NULL,
     deadline TEXT NOT NULL,
     on_rev TEXT NOT NULL,
-    off_rev TEXT NOT NULL
+    off_rev TEXT NOT NULL,
+    pending TEXT
 );
 
 CREATE TABLE IF NOT EXISTS auto_off_state (
@@ -161,6 +162,8 @@ _MIGRATIONS = [
     "ALTER TABLE schedules ADD COLUMN range_day_offset INTEGER",
     # Nhom tren trang Nha: bo qua lenh Bat cua ca nhom toi moc nay (v0.5.85, "mua thi khoi tuoi").
     "ALTER TABLE groups ADD COLUMN skip_until TEXT",
+    # Thiet bi mat ket noi luc toi gio Tat (JSON list) - tat bu khi ket noi lai (v0.6.2).
+    "ALTER TABLE active_ranges ADD COLUMN pending TEXT",
 ]
 
 # Chuyen du lieu cu 1 LAN DUY NHAT, ngay sau khi cot card_enabled vua duoc

@@ -392,13 +392,16 @@ async def _process_schedule(schedule: dict, missed_policy: str, expires_at: date
         await _run_slot(schedule, missed_policy, expires_at, pause_end, schedules, now, scheduled_dt, slot)
 
 
-async def _still_on(targets: list[str]) -> list[str]:
-    """Bo thiet bi HA bao la off/closed; doc state loi thi giu nguyen (van gui)."""
+async def _still_on(targets: list[str]) -> tuple[list[str], list[str]]:
+    """(can gui lenh, mat ket noi). Bo thiet bi HA bao la off/closed; doc state loi
+    thi giu nguyen (van gui). HA nhan lenh cho thiet bi unavailable ma khong lam gi
+    (hay gap luc HA vua khoi dong lai) nen phai nho lai de tat bu."""
     try:
         states = {s["entity_id"]: s.get("state") for s in await homeassistant.get_states()}
     except Exception:  # noqa: BLE001
-        return targets
-    return [e for e in targets if states.get(e) not in ("off", "closed")]
+        return targets, []
+    return ([e for e in targets if states.get(e) not in ("off", "closed")],
+            [e for e in targets if states.get(e) in ("unavailable", "unknown", None)])
 
 
 async def _run_slot(schedule: dict, missed_policy: str, expires_at: datetime | None, pause_end: datetime | None,
@@ -476,6 +479,7 @@ async def _run_slot(schedule: dict, missed_policy: str, expires_at: datetime | N
             _close_if_off(schedule, slot)
             return
     status, message = "success", None
+    gone: list[str] = []
     started = time.monotonic()
     log.info("Dispatch schedule=%s service=%s.%s targets=%s due=%s lateness=%.3fs",
              schedule["id"], action["domain"], action["service"], targets, slot,
@@ -484,7 +488,10 @@ async def _run_slot(schedule: dict, missed_policy: str, expires_at: datetime | N
         if not targets:
             raise ValueError("Schedule has no target entities")
         if action["service"] == "turn_off":
-            targets = await _still_on(targets)  # thiet bi da tat san thi khong gui lenh (v0.5.96)
+            targets, gone = await _still_on(targets)  # thiet bi da tat san thi khong gui lenh (v0.5.96)
+            if gone and schedule.get("group_id"):
+                message = tr(f"Đang mất kết nối, sẽ tắt khi kết nối lại: {', '.join(gone)}",
+                             f"Unavailable, will turn off when back: {', '.join(gone)}")
             if not targets:
                 message = tr("Thiết bị đã tắt sẵn, không gửi lệnh", "Device was already off, no command sent")
         if targets:
@@ -498,7 +505,12 @@ async def _run_slot(schedule: dict, missed_policy: str, expires_at: datetime | N
     crud.mark_executed(schedule["id"], slot, status)
     crud.add_history(schedule["id"], schedule["name"], slot, status, message)
     if status == "success":
-        _track_range(schedule, scheduled_dt, slot, schedules)
+        if gone and schedule.get("group_id"):
+            crud.set_range_pending(schedule["id"], slot, gone)  # giu khung mo
+        else:
+            _track_range(schedule, scheduled_dt, slot, schedules)
+    elif action["service"] == "turn_off" and schedule.get("group_id"):
+        _retry_later()  # HA dang khoi dong lai/loi tam thoi
     verify_targets = [e for e in targets if not _is_one_shot(e)]
     if status == "success" and verify_targets and action["service"] in ("turn_on", "turn_off") and crud.get_settings().get("verify_state"):
         task = asyncio.create_task(verify_state(schedule, action, verify_targets, slot_dt=scheduled_dt))
@@ -783,6 +795,8 @@ async def turn_off_running(schedule_ids: list[str], reason: str) -> list[str]:
 
 
 RECOVERY_INTERVAL_SECONDS = 30
+RETRY_DELAYS = (30, 120, 600)
+_retry_task: asyncio.Task | None = None
 RECOVERY_MAX_AGE = timedelta(hours=48)
 
 
@@ -820,14 +834,50 @@ def seed_active_ranges() -> int:
     return added
 
 
+def _retry_later() -> None:
+    """Lenh Tat vua loi ma ket noi su kien co the khong rot (nen khong co lan tat bu
+    nao khac): thu lai vai lan roi thoi, khong quet dinh ky."""
+    global _retry_task
+    if _retry_task is None or _retry_task.done():
+        _retry_task = asyncio.create_task(_retry_recover())
+
+
+async def _retry_recover() -> None:
+    for delay in RETRY_DELAYS:
+        await asyncio.sleep(delay)
+        try:
+            await recover_ranges()
+        except Exception:  # noqa: BLE001
+            log.exception("Loi khi thu tat bu lai")
+        now = datetime.now(_tz(DEFAULT_TIMEZONE))
+        if not any((d := _parse_dt(r["deadline"])) is None or d <= now for r in crud.list_ranges()):
+            return
+
+
+async def on_device_back(eid: str, old: dict | None, new: dict | None) -> None:
+    """Thiet bi vua ket noi lai (hoac vua duoc HA nap sau khi khoi dong): neu con
+    khung gio qua han cho no thi tat bu ngay."""
+    if (old or {}).get("state") not in _NO_STATE or (new or {}).get("state") in _NO_STATE:
+        return
+    now = datetime.now(_tz(DEFAULT_TIMEZONE))
+    for row in crud.list_ranges():
+        deadline = _parse_dt(row["deadline"])
+        off = crud.get_schedule(row["off_id"])
+        if deadline and deadline <= now and off and eid in (off.get("target_entities") or []):
+            await recover_ranges(trust_connection=True, only=eid)
+            return
+
+
 async def recover_ranges(now: datetime | None = None, states: list[dict] | None = None,
-                         trust_connection: bool = False) -> list[str]:
+                         trust_connection: bool = False, only: str | None = None) -> list[str]:
     """Tat bu (v0.5.79): khung gio da BAT thanh cong ma qua moc Tat chua tat (app
     tat/khoi dong lai, HA mat ket noi luc toi gio Tat), ke ca khung bat tu hom
     truoc. Chi tat bu khi: 2 moc con nguyen cau hinh (dau van tay), lich + card
     con bat, khong tam dung, khong qua RECOVERY_MAX_AGE, moc Tat chua chay khe
     sau do, dieu kien Tat dung, skip_once chua dat, ket noi HA on dinh VA thiet
     bi THUC SU dang bat (thiet bi da tat san thi chi xoa co, khong gui lenh).
+    Thiet bi mat ket noi/chua duoc HA nap: giu co, tat bu khi no tro lai
+    (on_device_back). `only` = chi xet khung co entity nay.
     Khung chua tung bat thi khong bao gio tat bu, cung khong bat bu. Chi chay 1
     lan moi khi HA ket noi lai (auto_off._on_ready), khong quet dinh ky;
     `trust_connection` bo qua cho on dinh vi ket noi vua doc duoc states.
@@ -846,10 +896,14 @@ async def recover_ranges(now: datetime | None = None, states: list[dict] | None 
     done: list[str] = []
     for row in crud.list_ranges():
         deadline = _parse_dt(row["deadline"])
-        if deadline is not None and now < deadline + timedelta(seconds=GRACE_SECONDS):
-            continue  # moc Tat binh thuong van dang phu trach
         on, off = by_id.get(row["on_id"]), by_id.get(row["off_id"])
         off_last = _parse_dt(off.get("last_scheduled_for")) if off else None
+        if only is not None and only not in ((off or {}).get("target_entities") or []):
+            continue
+        ran = deadline is not None and off_last == deadline  # moc Tat da xu ly khe nay
+        if deadline is not None and now < deadline + timedelta(seconds=0 if ran else GRACE_SECONDS):
+            continue  # moc Tat binh thuong van dang phu trach
+        pending = json.loads(row.get("pending") or "[]")
         stale = (
             deadline is None or on is None or off is None
             or _revision(on) != row["on_rev"] or _revision(off) != row["off_rev"]
@@ -858,27 +912,34 @@ async def recover_ranges(now: datetime | None = None, states: list[dict] | None 
             or now - deadline > RECOVERY_MAX_AGE
             or (pause_end is not None and pause_end > now)
             or (off_last is not None and off_last > deadline)
-            or (off_last == deadline and off.get("last_status") not in ("skipped_missed", "error", "skipped_inactive"))
+            or (off_last == deadline and not pending
+                and off.get("last_status") not in ("skipped_missed", "error", "skipped_inactive"))
         )
         targets = [e for e in (off or {}).get("target_entities") or [] if not _is_one_shot(e)]
+        if pending:
+            targets = [e for e in targets if e in pending]
         if stale or not targets:
             crud.close_range(row["on_id"])
             continue
         async with _slot_lock(off["id"]):
             fresh = crud.get_schedule(off["id"])
-            if fresh is None or (fresh.get("last_scheduled_for") == row["deadline"] and fresh.get("last_status") == "success"):
+            if not any(r["on_id"] == row["on_id"] and r["deadline"] == row["deadline"] for r in crud.list_ranges()):
+                continue  # lan tat bu khac vua xu ly
+            if fresh is None or (not pending and fresh.get("last_scheduled_for") == row["deadline"]
+                                 and fresh.get("last_status") == "success"):
                 crud.close_range(row["on_id"])
                 continue
             if not trust_connection and not await homeassistant.ensure_stable():
                 continue  # giu lai, thu khi HA on dinh
             live = [e for e in targets if state_by.get(e) not in ("off", "closed", "unavailable", "unknown", None)]
+            gone = [e for e in targets if state_by.get(e) in _NO_STATE]
             if not live:
                 # Khong con thiet bi nao dang bat: xoa co. Con thiet bi mat ket noi thi giu co.
-                if not any(state_by.get(e) in ("unavailable", "unknown") for e in targets):
+                if not gone:
                     crud.close_range(row["on_id"])
                 continue
             targets = live
-            if fresh.get("skip_once"):
+            if fresh.get("skip_once") and not ran:
                 crud.mark_executed(off["id"], row["deadline"], "skipped_once")
                 crud.close_range(row["on_id"])
                 continue
@@ -893,11 +954,16 @@ async def recover_ranges(now: datetime | None = None, states: list[dict] | None 
                     await homeassistant.call_service(action["domain"], action["service"], targets, action.get("service_data") or {})
             except Exception as exc:  # noqa: BLE001 - giu lai, thu khi HA on dinh tro lai
                 log.warning("Tat bu khung %s that bai: %s", row["on_id"], exc)
+                _retry_later()
                 continue
             crud.mark_executed(off["id"], row["deadline"], "success")
             crud.add_history(off["id"], off["name"], row["deadline"], "success",
-                             tr("Tắt bù: quá giờ Tắt khi App/Home Assistant không chạy", "Catch-up off: the end time passed while the app/Home Assistant was down"))
-            crud.close_range(row["on_id"])
+                             tr("Tắt bù: quá giờ Tắt khi App/Home Assistant không chạy hoặc thiết bị mất kết nối",
+                                "Catch-up off: the end time passed while the app/Home Assistant or the device was offline"))
+            if gone:
+                crud.set_range_pending(off["id"], row["deadline"], gone)
+            else:
+                crud.close_range(row["on_id"])
             await manager.broadcast("schedule_executed", {"id": off["id"], "status": "success"})
             done.append(row["on_id"])
     return done
@@ -952,7 +1018,7 @@ async def scheduler_loop() -> None:
             await asyncio.sleep(max(0, TICK_SECONDS - (time.monotonic() - tick_started)))
     finally:
         tasks = list(pending.values()) + list(_verify_tasks)
-        for extra in (observer_task, maintenance_task):
+        for extra in (observer_task, maintenance_task, _retry_task):
             if extra is not None:
                 tasks.append(extra)
         for task in tasks:

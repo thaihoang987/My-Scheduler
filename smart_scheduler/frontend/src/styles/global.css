@@ -685,7 +685,15 @@ body {
   color: var(--accent);
 }
 
-.device-detail__name { font-size: 20px; font-weight: 700; }
+.device-detail__name {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  background: none; border: none; padding: 0; color: inherit; font-family: inherit;
+  font-size: 20px; font-weight: 700; cursor: pointer;
+}
+.device-detail__name svg { color: var(--accent); flex: none; }
+.device-detail__rename { display: flex; flex-direction: column; gap: 8px; }
+.device-detail__rename .input { width: 100%; text-align: center; }
+.device-detail__rename-actions { display: flex; justify-content: center; gap: 8px; }
 .device-detail__area { font-size: 13px; color: var(--text-muted); margin-top: 2px; }
 .device-detail__state { font-size: 13px; color: var(--text-muted); margin-top: 6px; }
 .device-detail__state--on { color: var(--success); font-weight: 600; }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2
+
+- Fix: a time range could leave its device on after Home Assistant was restarted. If the device was unavailable (or not loaded yet) at the end time, the app now remembers it and turns it off as soon as it comes back. A turn-off command that fails because Home Assistant is still starting is retried after 30 s, 2 min and 10 min.
+- Rename a device right on its page: tap the name, type, Save. For a single device, leaving it empty goes back to the Home Assistant name. Nothing is renamed inside Home Assistant.
+
 ## 0.6.1
 
 - Companion device: tapping a companion card on the Home page now opens a detail sheet instead of the full editor. It lists every device in the group with its live state (on/off), and each one has its own switch to pause it, like the switch on a single schedule. A paused device stays in the group, but turning it on or off no longer drives the companion. Devices can be added (+ Add device) or removed (×), and the turn-off delay changed, right there; every change is saved immediately. "Edit" still opens the full editor, for example to pick a different companion device.

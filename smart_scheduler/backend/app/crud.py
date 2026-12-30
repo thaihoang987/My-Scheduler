@@ -193,6 +193,13 @@ def open_range(on_id: str, off_id: str, start: str, deadline: str, on_rev: str, 
                   (on_id, off_id, start, deadline, on_rev, off_rev))
 
 
+def set_range_pending(off_id: str, deadline: str, entity_ids: list[str]) -> None:
+    """Moc Tat da chay nhung `entity_ids` dang mat ket noi - giu co de tat bu."""
+    with tx() as c:
+        c.execute("UPDATE active_ranges SET pending=? WHERE off_id=? AND deadline=?",
+                  (json.dumps(entity_ids), off_id, deadline))
+
+
 def list_ranges() -> list[dict]:
     return [dict(r) for r in get_conn().execute("SELECT * FROM active_ranges ORDER BY deadline").fetchall()]
 
