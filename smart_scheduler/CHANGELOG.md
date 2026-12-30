@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.3
+
+- Fix: "Auto-off after being on" now retries a failed turn-off command after 30 s, 2 min and 10 min. Before, a command that failed once was not sent again until Home Assistant reconnected.
+
 ## 0.6.2
 
 - Fix: a time range could leave its device on after Home Assistant was restarted. If the device was unavailable (or not loaded yet) at the end time, the app now remembers it and turns it off as soon as it comes back. A turn-off command that fails because Home Assistant is still starting is retried after 30 s, 2 min and 10 min.
