@@ -49,6 +49,15 @@ def set_ready_hook(hook) -> None:
     _ready_hook = hook
 
 
+_event_hook = None
+
+
+def set_event_hook(hook) -> None:
+    """Viec them can lam moi khi 1 thiet bi doi trang thai (tat bu khi ket noi lai)."""
+    global _event_hook
+    _event_hook = hook
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -320,6 +329,11 @@ async def _on_event(eid: str, old: dict | None, new: dict | None) -> None:
         await companion.on_change(eid, old, new)
     except Exception:  # noqa: BLE001
         log.exception("Loi khi xu ly Thiet bi mo cung %s", eid)
+    if _event_hook:
+        try:
+            await _event_hook(eid, old, new)
+        except Exception:  # noqa: BLE001
+            log.exception("Loi khi tat bu cho %s", eid)
     await on_change(eid, old, new)
 
 

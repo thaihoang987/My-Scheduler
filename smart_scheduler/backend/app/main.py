@@ -14,7 +14,7 @@ from app.api import backup, entities, groups, history, manual, presence as prese
 from app.db import init_db
 from app.homeassistant import connection_mode
 from app.i18n import tr
-from app.scheduler_engine import normalize_range_days, recover_ranges, scheduler_loop, seed_active_ranges
+from app.scheduler_engine import normalize_range_days, on_device_back, recover_ranges, scheduler_loop, seed_active_ranges
 from app.ws import manager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -140,6 +140,7 @@ async def lifespan(app: FastAPI):
     _scheduler_task = asyncio.create_task(scheduler_loop())
     _presence_task = asyncio.create_task(presence.presence_loop())
     auto_off.set_ready_hook(_on_ha_ready)
+    auto_off.set_event_hook(on_device_back)
     manager.add_listener(auto_off.on_schedule_event)
     manager.add_listener(companion.on_schedule_event)
     _auto_off_task = asyncio.create_task(auto_off.auto_off_loop())

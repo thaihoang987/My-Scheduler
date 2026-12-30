@@ -305,7 +305,7 @@ def test_reorder_does_not_cancel_catch_up(fake_ha):
 def test_no_catch_up_when_off_condition_false(fake_ha):
     on, off = make_pair("20:00:00", "22:00:00")
     crud.update_schedule(off["id"], {"conditions": [{"entity_id": "switch.b", "state": "on"}]})
-    fake_ha.states = [{"entity_id": "switch.b", "state": "off"}]
+    fake_ha.states = [{"entity_id": "switch.b", "state": "off"}, {"entity_id": "switch.a", "state": "on"}]
     ran_on(crud.get_schedule(on["id"]), datetime(2026, 10, 1, 20, 0, tzinfo=TZ))
     assert run(scheduler_engine.recover_ranges(datetime(2026, 10, 2, 8, 0, tzinfo=TZ))) == []
     assert fake_ha.calls == [] and crud.list_ranges() == []

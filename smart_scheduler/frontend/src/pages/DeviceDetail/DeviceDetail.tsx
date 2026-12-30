@@ -75,6 +75,33 @@ export function DeviceDetail({
     return () => window.clearInterval(id);
   }, []);
 
+  /** Doi ten ngay tren trang thiet bi. 1 thiet bi: dat alias (dung chung moi noi
+   * trong app, KHONG doi ten trong HA), de trong = tro ve ten HA. The nhieu thiet
+   * bi: ten the chinh la ten lich nen khong duoc de trong. */
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const [savingName, setSavingName] = useState(false);
+  const [nameError, setNameError] = useState("");
+  async function saveName() {
+    if (nameDraft === null || savingName) return;
+    const name = nameDraft.trim();
+    const single = group.entityIds.length === 1 && group.schedules.every((s) => s.target_entities.length === 1);
+    if (!name && !single) return;
+    setSavingName(true);
+    setNameError("");
+    try {
+      if (single) await api.setAlias(group.entityIds[0], { alias: name, added: true });
+      // Ten lich di theo de Nhat ky hien ten moi.
+      const scheduleName = name || group.singleEntity?.ha_friendly_name || group.entityIds[0];
+      await Promise.all(group.schedules.map((s) => api.updateSchedule(s.id, { ...s, name: scheduleName })));
+      setNameDraft(null);
+      reload();
+    } catch {
+      setNameError(tr("Không lưu được tên, thử lại.", "Could not save the name, try again."));
+    } finally {
+      setSavingName(false);
+    }
+  }
+
   useMdiIcons(); // render lai khi thu vien icon day du nap xong
 
   const visual = visualFor(group.domain, group.title, group.singleEntity?.icon);
@@ -162,7 +189,36 @@ export function DeviceDetail({
         <div className={`device-detail__icon ${group.isOn ? "device-detail__icon--on" : ""}`} style={{ "--accent": visual.color } as React.CSSProperties}>
           <Icon path={visual.icon} size={36} />
         </div>
-        <div className="device-detail__name">{group.title}</div>
+        {nameDraft === null ? (
+          <button className="device-detail__name" onClick={() => setNameDraft(group.title)} title={tr("Đổi tên", "Rename")}>
+            {group.title} <Icon path={mdiPencilOutline} size={16} />
+          </button>
+        ) : (
+          <form
+            className="device-detail__rename"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveName();
+            }}
+          >
+            <input
+              className="input"
+              autoFocus
+              value={nameDraft}
+              maxLength={80}
+              aria-label={tr("Tên thiết bị", "Device name")}
+              placeholder={group.singleEntity?.ha_friendly_name}
+              onFocus={(e) => e.target.select()}
+              onChange={(e) => setNameDraft(e.target.value)}
+              onKeyDown={(e) => e.key === "Escape" && setNameDraft(null)}
+            />
+            <div className="device-detail__rename-actions">
+              <button type="button" className="btn btn--ghost" onClick={() => setNameDraft(null)}>{tr("Huỷ", "Cancel")}</button>
+              <button type="submit" className="btn btn--primary" disabled={savingName}>{tr("Lưu tên", "Save")}</button>
+            </div>
+            {nameError && <div className="device-detail__missing">{nameError}</div>}
+          </form>
+        )}
         {group.area && <div className="device-detail__area">{group.area}</div>}
         {group.singleEntity && (
           <div className={`device-detail__state ${group.singleEntity.state === "on" ? "device-detail__state--on" : ""}`}>
